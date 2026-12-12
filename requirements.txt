@@ -74,7 +74,8 @@ XlsxWriter==3.2.9
 # which XSS-checks the rendered body before wkhtmltopdf sees it.
 pdfkit==1.0.0
 PyMuPDF>=1.28.2,<2
-reportlab==4.0.9
+reportlab==4.4.3
+svglib==2.3.1
 xhtml2pdf==0.2.17
 
 # Web scraping & HTML
@@ -154,9 +155,7 @@ en_core_web_sm @ https://github.com/explosion/spacy-models/releases/download/en_
 bleach==6.4.0
 # bleach's CSS sanitizer (used by base.templatetags.basefilters.sanitize_html to
 # keep inline colour in rich text) imports tinycss2, which bleach does not
-# require -- it is the bleach[css] extra. It currently arrives only as a
-# transitive dependency of svglib, which is itself not pinned here, so without
-# this line the filter breaks at import on a clean install.
+# require -- it is the bleach[css] extra. Keep this direct dependency pinned.
 tinycss2==1.5.1
 gunicorn==23.0.0
 packaging==26.3
