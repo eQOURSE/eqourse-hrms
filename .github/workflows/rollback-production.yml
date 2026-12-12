@@ -1,0 +1,55 @@
+# Manual rollback of EC2 production to a previously verified release.
+name: Rollback Web Production
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_tag:
+        description: "Verified web-prod backup tag"
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: web-production-deploy
+  cancel-in-progress: false
+
+jobs:
+  rollback:
+    if: github.ref == 'refs/heads/production' && vars.WEB_PRODUCTION_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    environment: production
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve verified release tag
+        id: release
+        env:
+          TARGET_TAG: ${{ inputs.target_tag }}
+        run: |
+          set -euo pipefail
+          [[ "$TARGET_TAG" =~ ^web-prod-[0-9]{8}-[0-9]{4}-[a-f0-9]{7}$ ]]
+          SHA=$(git rev-parse --verify "refs/tags/$TARGET_TAG^{commit}")
+          git merge-base --is-ancestor "$SHA" "$GITHUB_SHA"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'ap-south-1' }}
+
+      - name: Roll back and wait for production verification
+        env:
+          INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+          SSM_DOCUMENT: ${{ vars.WEB_ROLLBACK_SSM_DOCUMENT }}
+          TARGET_SHA: ${{ steps.release.outputs.sha }}
+        run: bash deploy/ci-ssm.sh

@@ -1,0 +1,150 @@
+# Autonomous production deployment pipeline for eQOURSE HRMS (work.eqourse.com).
+#
+# Triggered automatically when changes land on `production` (or manually via workflow_dispatch).
+# 1. Verify: Postgres migration-drift check, horilla_api regression suite, and Docker image build.
+# 2. Deploy: OIDC -> AWS SSM on EC2 (/opt/eqourse-hrms), running pre-deploy encrypted backup
+#    and deploy/deploy.sh with automatic restoration of the running images on failure.
+# 3. Backup Git Tag: Create an annotated tag after health and readiness succeed.
+name: Deploy Web Production
+
+on:
+  push:
+    branches: [production]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: web-production-deploy
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: horilla_ci
+          POSTGRES_PASSWORD: horilla_ci
+          POSTGRES_DB: horilla_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U horilla_ci -d horilla_ci"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libcairo2 libpango-1.0-0 libpangocairo-1.0-0 \
+            libgdk-pixbuf-2.0-0 libffi8 shared-mime-info
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          for attempt in 1 2 3; do
+            bash .github/scripts/install-requirements.sh && break
+            [ "$attempt" -eq 3 ] && exit 1
+            sleep 20
+          done
+
+      - name: Ensure local_settings stub exists
+        run: |
+          if [ ! -f horilla/settings/local_settings.py ]; then
+            printf '%s\n' '# Ephemeral for CI' > horilla/settings/local_settings.py
+          fi
+
+      - name: Check for missing migrations
+        env:
+          DJANGO_SETTINGS_MODULE: horilla.settings
+          DEBUG: "True"
+          SECRET_KEY: ci-dev-not-for-production
+          ALLOWED_HOSTS: localhost,127.0.0.1
+          DATABASE_URL: postgres://horilla_ci:horilla_ci@localhost:5432/horilla_ci
+        run: python manage.py makemigrations --check --dry-run
+
+      - name: Run horilla_api tests against PostgreSQL
+        env:
+          DJANGO_SETTINGS_MODULE: horilla.settings
+          DEBUG: "True"
+          SECRET_KEY: ci-dev-not-for-production
+          ALLOWED_HOSTS: localhost,127.0.0.1
+          DATABASE_URL: postgres://horilla_ci:horilla_ci@localhost:5432/horilla_ci
+        run: python manage.py test horilla_api.tests --verbosity=2
+
+      - name: Smoke build production Docker image
+        run: docker compose -f docker-compose.yml build web
+
+  deploy:
+    needs: verify
+    if: github.ref == 'refs/heads/production' && vars.WEB_PRODUCTION_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    environment: production
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Configure AWS credentials via OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION || 'ap-south-1' }}
+
+      - name: Deploy and wait for production verification
+        env:
+          INSTANCE_ID: ${{ vars.EC2_INSTANCE_ID }}
+          SSM_DOCUMENT: ${{ vars.WEB_DEPLOY_SSM_DOCUMENT }}
+          TARGET_SHA: ${{ github.sha }}
+        run: bash deploy/ci-ssm.sh
+
+  tag-and-release:
+    needs: deploy
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Create annotated backup Git tag & GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          SHORT_SHA="${TARGET_SHA:0:7}"
+          STAMP="$(date -u -d "$(git show -s --format=%cI "$TARGET_SHA")" +%Y%m%d-%H%M)"
+          TAG="web-prod-${STAMP}-${SHORT_SHA}"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          if git show-ref --verify --quiet "refs/tags/$TAG"; then
+            test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$TARGET_SHA"
+          else
+            git tag -a "$TAG" "$TARGET_SHA" -m "Verified production deployment $TARGET_SHA, run $GITHUB_RUN_ID"
+            git push origin "refs/tags/$TAG"
+          fi
