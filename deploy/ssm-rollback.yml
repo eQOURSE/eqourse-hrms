@@ -1,0 +1,14 @@
+schemaVersion: '2.2'
+description: Rollback a verified eQOURSE HRMS commit on the production host.
+parameters:
+  Commit:
+    type: String
+    allowedPattern: '^[0-9a-f]{40}$'
+    interpolationType: ENV_VAR
+mainSteps:
+  - action: aws:runShellScript
+    name: rollbackRelease
+    inputs:
+      timeoutSeconds: '2100'
+      runCommand:
+        - /bin/bash /usr/local/sbin/eqourse-hrms-ci-deploy "$SSM_Commit" rollback
